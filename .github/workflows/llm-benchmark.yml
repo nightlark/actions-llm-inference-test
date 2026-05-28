@@ -19,6 +19,11 @@ on:
         required: false
         type: string
         default: "42"
+      hw_probe:
+        description: "Probe hardware on all GitHub Actions runners"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,6 +41,7 @@ jobs:
   # ────────────────────────────────────────────────────────────────────────
   hardware-discovery:
     name: HW probe ▸ ${{ matrix.runner }}
+    if: inputs.hw_probe
     strategy:
       fail-fast: false
       matrix:
