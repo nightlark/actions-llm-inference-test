@@ -1,0 +1,533 @@
+name: LLM benchmark on GitHub-hosted runners
+
+# Manual trigger only — both jobs burn meaningful runner time.
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "Prompt to send to each model (job 2)"
+        required: true
+        type: string
+        default: "In three sentences, explain how a modern CPU's instruction pipeline keeps multiple instructions in flight at the same time."
+      n_predict:
+        description: "Max tokens to generate per model (job 2)"
+        required: false
+        type: string
+        default: "192"
+      seed:
+        description: "RNG seed for reproducibility (job 2)"
+        required: false
+        type: string
+        default: "42"
+
+permissions:
+  contents: read
+
+# Cancel an older in-flight run of this workflow on the same ref when a new one starts.
+concurrency:
+  group: llm-bench-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ────────────────────────────────────────────────────────────────────────
+  # JOB 1 — Hardware discovery across every public GitHub-hosted runner.
+  # Dumps CPU, RAM, disk, GPU / accelerator probes to the job summary so
+  # we can see which runners might actually be interesting for inference.
+  # ────────────────────────────────────────────────────────────────────────
+  hardware-discovery:
+    name: HW probe ▸ ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          # Linux x64
+          - ubuntu-latest      # 4 CPU / 16 GB / x64
+          - ubuntu-24.04       # 4 CPU / 16 GB / x64
+          - ubuntu-22.04       # 4 CPU / 16 GB / x64
+          # Linux ARM64
+          - ubuntu-24.04-arm   # 4 CPU / 16 GB / arm64
+          - ubuntu-22.04-arm   # 4 CPU / 16 GB / arm64
+          # Single-CPU Linux container (15-min cap, tools limited)
+          - ubuntu-slim        # 1 CPU / 5 GB  / x64
+          # Windows x64
+          - windows-latest     # 4 CPU / 16 GB / x64
+          - windows-2025       # 4 CPU / 16 GB / x64
+          - windows-2022       # 4 CPU / 16 GB / x64
+          # Windows ARM64
+          - windows-11-arm     # 4 CPU / 16 GB / arm64
+          # macOS Apple Silicon (M1, has integrated GPU usable via Metal)
+          - macos-latest       # 3 CPU / 7 GB  / arm64 (M1)
+          - macos-14           # 3 CPU / 7 GB  / arm64 (M1)
+          - macos-15           # 3 CPU / 7 GB  / arm64 (M1)
+          - macos-26           # 3 CPU / 7 GB  / arm64 (M1)
+          # macOS Intel
+          - macos-15-intel     # 4 CPU / 14 GB / x64
+          - macos-26-intel     # 4 CPU / 14 GB / x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+
+    steps:
+      - name: Probe hardware
+        shell: bash
+        run: |
+          # Don't abort the probe if any individual command is missing; we
+          # want to see partial info rather than nothing.
+          set +e
+
+          probe_linux() {
+            echo "── uname ─────────────────────────────────────────────"
+            uname -a
+            echo
+            echo "── /etc/os-release ───────────────────────────────────"
+            cat /etc/os-release 2>/dev/null
+            echo
+            echo "── nproc / lscpu ─────────────────────────────────────"
+            echo "nproc: $(nproc 2>/dev/null)"
+            lscpu 2>/dev/null
+            echo
+            echo "── memory ────────────────────────────────────────────"
+            free -h 2>/dev/null || cat /proc/meminfo 2>/dev/null | head -5
+            echo
+            echo "── disk (workspace volume) ───────────────────────────"
+            df -h "$GITHUB_WORKSPACE" 2>/dev/null || df -h /
+            echo
+            echo "── GPU / accelerator probes ──────────────────────────"
+            echo "-- lspci VGA/3D/Display --"
+            lspci 2>/dev/null | grep -iE 'vga|3d|display|nvidia|amd/ati|intel.*graphics' \
+              || echo "  (lspci unavailable, or no GPU device listed)"
+            echo "-- /dev/dri (DRI render nodes) --"
+            ls -la /dev/dri 2>/dev/null || echo "  (no /dev/dri)"
+            echo "-- nvidia-smi --"
+            nvidia-smi 2>/dev/null || echo "  (no nvidia-smi)"
+            echo "-- rocm-smi --"
+            rocm-smi 2>/dev/null || echo "  (no rocm-smi)"
+            echo "-- vulkaninfo --"
+            if command -v vulkaninfo >/dev/null 2>&1; then
+              vulkaninfo --summary 2>/dev/null | head -60
+            else
+              echo "  (vulkaninfo not installed)"
+            fi
+            echo "-- clinfo (OpenCL) --"
+            if command -v clinfo >/dev/null 2>&1; then
+              clinfo -l 2>/dev/null
+            else
+              echo "  (clinfo not installed)"
+            fi
+            echo "-- CPU flags (relevant SIMD) --"
+            grep -m1 -o -E '\b(avx|avx2|avx512[a-z_]*|sse4_1|sse4_2|neon|asimd|sve|sve2|i8mm|bf16|fp16|dotprod)\b' \
+              /proc/cpuinfo 2>/dev/null | sort -u | paste -sd' ' -
+          }
+
+          probe_macos() {
+            echo "── uname ─────────────────────────────────────────────"
+            uname -a
+            echo
+            echo "── sw_vers ───────────────────────────────────────────"
+            sw_vers
+            echo
+            echo "── CPU ───────────────────────────────────────────────"
+            sysctl -n machdep.cpu.brand_string 2>/dev/null
+            echo "ncpu:        $(sysctl -n hw.ncpu        2>/dev/null)"
+            echo "logicalcpu:  $(sysctl -n hw.logicalcpu  2>/dev/null)"
+            echo "physicalcpu: $(sysctl -n hw.physicalcpu 2>/dev/null)"
+            echo "perflevel0 (P): $(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null) phys / $(sysctl -n hw.perflevel0.logicalcpu 2>/dev/null) log"
+            echo "perflevel1 (E): $(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null) phys / $(sysctl -n hw.perflevel1.logicalcpu 2>/dev/null) log"
+            echo
+            echo "── memory ────────────────────────────────────────────"
+            mem_bytes=$(sysctl -n hw.memsize 2>/dev/null)
+            echo "hw.memsize: ${mem_bytes} bytes (~$((mem_bytes / 1024 / 1024 / 1024)) GiB)"
+            echo
+            echo "── disk ──────────────────────────────────────────────"
+            df -h "$GITHUB_WORKSPACE" 2>/dev/null || df -h /
+            echo
+            echo "── System Profiler: Hardware ─────────────────────────"
+            system_profiler SPHardwareDataType 2>/dev/null
+            echo
+            echo "── System Profiler: Displays / GPU ───────────────────"
+            # On Apple Silicon this lists the integrated GPU (Metal device).
+            system_profiler SPDisplaysDataType 2>/dev/null
+            echo
+            echo "── Metal device feature set probe ────────────────────"
+            # Ask Metal what GPU it sees (name, unified memory, recommended
+            # working-set size). Written via a temp .swift file so we don't
+            # have to fight YAML/heredoc indentation.
+            if command -v swift >/dev/null 2>&1; then
+              cat > /tmp/probe.swift <<'SWIFT_EOF'
+          import Metal
+          if let d = MTLCreateSystemDefaultDevice() {
+              print("Metal device:     \(d.name)")
+              print("Low power:        \(d.isLowPower)")
+              print("Unified memory:   \(d.hasUnifiedMemory)")
+              print("Recommended WSL:  \(d.recommendedMaxWorkingSetSize) bytes")
+          } else {
+              print("No Metal device")
+          }
+          SWIFT_EOF
+              swift /tmp/probe.swift 2>&1 || echo "  (Swift Metal probe failed)"
+            else
+              echo "  (no swift compiler available for Metal probe)"
+            fi
+          }
+
+          probe_windows() {
+            echo "── uname ─────────────────────────────────────────────"
+            uname -a
+            echo
+            echo "── cmd ver ───────────────────────────────────────────"
+            cmd //c ver
+            echo
+            echo "── OS ────────────────────────────────────────────────"
+            powershell.exe -NoProfile -Command \
+              "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture,BuildNumber | Format-List"
+            echo
+            echo "── CPU ───────────────────────────────────────────────"
+            powershell.exe -NoProfile -Command \
+              "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed,Architecture,L2CacheSize,L3CacheSize | Format-List"
+            echo
+            echo "── Memory ────────────────────────────────────────────"
+            powershell.exe -NoProfile -Command \
+              "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"
+            echo
+            echo "── Disk (workspace) ──────────────────────────────────"
+            powershell.exe -NoProfile -Command \
+              "Get-PSDrive C | Select-Object Used,Free,@{n='UsedGB';e={[math]::Round(\$_.Used/1GB,1)}},@{n='FreeGB';e={[math]::Round(\$_.Free/1GB,1)}} | Format-List"
+            echo
+            echo "── GPU ───────────────────────────────────────────────"
+            powershell.exe -NoProfile -Command \
+              "Get-CimInstance Win32_VideoController | Select-Object Name,VideoProcessor,AdapterRAM,DriverVersion,VideoModeDescription | Format-List"
+            echo
+            echo "── nvidia-smi ────────────────────────────────────────"
+            if command -v nvidia-smi >/dev/null 2>&1; then
+              nvidia-smi
+            else
+              echo "  (no nvidia-smi)"
+            fi
+            echo "── dxdiag (display section) ──────────────────────────"
+            # dxdiag is async; skip on ARM if missing.
+            powershell.exe -NoProfile -Command \
+              "try { \$f=New-TemporaryFile; dxdiag /t \$f.FullName | Out-Null; Start-Sleep -s 4; Get-Content \$f.FullName | Select-String -Pattern 'Card name|Manufacturer|Chip type|Display Memory|Dedicated Memory|Shared Memory|Driver Version' } catch { Write-Host '(dxdiag unavailable)' }"
+          }
+
+          {
+            printf '## 🖥️  `%s`\n\n' "${{ matrix.runner }}"
+            printf '| Field | Value |\n|---|---|\n'
+            printf '| Workflow label | `%s` |\n' "${{ matrix.runner }}"
+            printf '| RUNNER_OS | `%s` |\n' "$RUNNER_OS"
+            printf '| RUNNER_ARCH | `%s` |\n' "$RUNNER_ARCH"
+            printf '| RUNNER_NAME | `%s` |\n' "${RUNNER_NAME:-?}"
+            printf '\n<details><summary>Detailed hardware probe</summary>\n\n```text\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Run the probe, capturing both stdout and stderr.
+          (
+            case "$RUNNER_OS" in
+              Linux)   probe_linux   ;;
+              macOS)   probe_macos   ;;
+              Windows) probe_windows ;;
+              *)       echo "Unknown RUNNER_OS=$RUNNER_OS" ;;
+            esac
+          ) 2>&1 | tee /tmp/hwinfo.txt >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            printf '```\n\n</details>\n\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload raw hardware log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hwinfo-${{ matrix.runner }}
+          path: /tmp/hwinfo.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ────────────────────────────────────────────────────────────────────────
+  # JOB 2 — LLM inference matrix.
+  #
+  # Runner picks, from the table at
+  # https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+  # (rationale per row in the matrix). All four picks have 4 vCPUs of
+  # roughly comparable budget; macos-latest additionally has an Apple
+  # Silicon GPU that llama.cpp's Metal backend will use automatically.
+  #
+  # Models: 4-bit GGUFs ranging from ~0.4 GB to ~2.2 GB so even the 7 GB
+  # macos-latest M1 box has room for the largest. Each runs the same
+  # workflow_dispatch prompt; output and llama.cpp's own timings go to
+  # the run's step summary.
+  # ────────────────────────────────────────────────────────────────────────
+  llm-inference:
+    name: ${{ matrix.model.label }} ▸ ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        runner:
+          - ubuntu-latest      # x64 Linux baseline, 4 CPU / 16 GB
+          - ubuntu-24.04-arm   # arm64 Linux (Ampere/Cobalt), 4 CPU / 16 GB
+          - windows-latest     # Windows baseline, 4 CPU / 16 GB
+          - macos-latest       # Apple Silicon w/ Metal GPU, 3 CPU / 7 GB
+        model:
+          - label: qwen2.5-0.5b
+            hf: bartowski/Qwen2.5-0.5B-Instruct-GGUF
+            quant: Q4_K_M
+            approx_size_mb: 400
+          - label: llama-3.2-1b
+            hf: bartowski/Llama-3.2-1B-Instruct-GGUF
+            quant: Q4_K_M
+            approx_size_mb: 770
+          - label: llama-3.2-3b
+            hf: bartowski/Llama-3.2-3B-Instruct-GGUF
+            quant: Q4_K_M
+            approx_size_mb: 2020
+          - label: phi-3.5-mini
+            hf: bartowski/Phi-3.5-mini-instruct-GGUF
+            quant: Q4_K_M
+            approx_size_mb: 2380
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      LLAMACPP_RELEASE: latest   # set to e.g. b9374 to pin
+      GH_TOKEN: ${{ github.token }}
+      PROMPT: ${{ inputs.prompt }}
+      N_PREDICT: ${{ inputs.n_predict }}
+      SEED: ${{ inputs.seed }}
+      MODEL_HF: ${{ matrix.model.hf }}
+      MODEL_QUANT: ${{ matrix.model.quant }}
+      MODEL_LABEL: ${{ matrix.model.label }}
+
+    steps:
+      # ── Install llama.cpp ──────────────────────────────────────────────
+      - name: Install llama.cpp (macOS via Homebrew, brings Metal support)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # On Apple Silicon this formula is compiled with -DGGML_METAL=ON, so
+          # llama-cli will offload to the integrated GPU by default.
+          brew update --quiet || true
+          brew install llama.cpp
+          which llama-cli
+          llama-cli --version 2>&1 | head -5 || true
+
+      - name: Install llama.cpp (Linux, prebuilt release)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)        ASSET_SUFFIX='bin-ubuntu-x64.tar.gz'   ;;
+            aarch64|arm64) ASSET_SUFFIX='bin-ubuntu-arm64.tar.gz' ;;
+            *) echo "Unsupported arch $(uname -m)"; exit 1 ;;
+          esac
+
+          # Pick the release: 'latest' or a pinned build tag.
+          if [ "${LLAMACPP_RELEASE}" = "latest" ]; then
+            tag="$(gh release view --repo ggml-org/llama.cpp --json tagName --jq .tagName)"
+          else
+            tag="${LLAMACPP_RELEASE}"
+          fi
+          echo "Using llama.cpp release tag: $tag"
+
+          # Find the asset URL for our arch. Reject variants we don't want
+          # (vulkan/rocm/openvino/sycl/hip) by name pattern.
+          asset_url="$(gh release view "$tag" --repo ggml-org/llama.cpp --json assets \
+            --jq ".assets
+                  | map(select(.name | endswith(\"${ASSET_SUFFIX}\")))
+                  | map(select(.name | test(\"vulkan|rocm|openvino|sycl|hip|s390x\") | not))
+                  | .[0].url")"
+          if [ -z "$asset_url" ] || [ "$asset_url" = "null" ]; then
+            echo "Could not resolve asset for suffix ${ASSET_SUFFIX} in tag $tag"; exit 1
+          fi
+          echo "Downloading: $asset_url"
+          curl -fsSL --retry 3 "$asset_url" -o /tmp/llama.tgz
+          mkdir -p "$HOME/llama.cpp"
+          tar -xzf /tmp/llama.tgz -C "$HOME/llama.cpp"
+
+          # The release tarball lays out a build/bin/ subtree.
+          cli="$(find "$HOME/llama.cpp" -type f -name 'llama-cli' -perm -u+x | head -n1)"
+          if [ -z "$cli" ]; then
+            echo "llama-cli not found in extracted archive"; find "$HOME/llama.cpp" -maxdepth 3; exit 1
+          fi
+          bindir="$(dirname "$cli")"
+          libdir="$(dirname "$(find "$HOME/llama.cpp" -type f -name 'libllama.so' | head -n1 || true)")"
+          [ -z "$libdir" ] && libdir="$bindir"
+          echo "$bindir" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$libdir:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          "$cli" --version 2>&1 | head -5 || true
+
+      - name: Install llama.cpp (Windows, prebuilt release)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_ARCH" in
+            X64)   ASSET_SUFFIX='bin-win-cpu-x64.zip'   ;;
+            ARM64) ASSET_SUFFIX='bin-win-cpu-arm64.zip' ;;
+            *) echo "Unsupported arch $RUNNER_ARCH"; exit 1 ;;
+          esac
+
+          if [ "${LLAMACPP_RELEASE}" = "latest" ]; then
+            tag="$(gh release view --repo ggml-org/llama.cpp --json tagName --jq .tagName)"
+          else
+            tag="${LLAMACPP_RELEASE}"
+          fi
+          echo "Using llama.cpp release tag: $tag"
+
+          asset_url="$(gh release view "$tag" --repo ggml-org/llama.cpp --json assets \
+            --jq ".assets | map(select(.name | endswith(\"${ASSET_SUFFIX}\"))) | .[0].url")"
+          if [ -z "$asset_url" ] || [ "$asset_url" = "null" ]; then
+            echo "Could not resolve asset for suffix ${ASSET_SUFFIX} in tag $tag"; exit 1
+          fi
+          echo "Downloading: $asset_url"
+          curl -fsSL --retry 3 "$asset_url" -o /tmp/llama.zip
+          mkdir -p "$HOME/llama.cpp"
+          # 'unzip' is provided by Git for Windows' MSYS in the bash shell.
+          unzip -q /tmp/llama.zip -d "$HOME/llama.cpp"
+
+          cli_exe="$(find "$HOME/llama.cpp" -type f -iname 'llama-cli.exe' | head -n1)"
+          if [ -z "$cli_exe" ]; then
+            echo "llama-cli.exe not found"; find "$HOME/llama.cpp" -maxdepth 3; exit 1
+          fi
+          bindir="$(dirname "$cli_exe")"
+          # Use cygpath -w so $GITHUB_PATH gets a Windows-native path.
+          echo "$(cygpath -w "$bindir")" >> "$GITHUB_PATH"
+          "$cli_exe" --version 2>&1 | head -5 || true
+
+      # ── Pre-flight: log resolved binary location and a tiny health check ─
+      - name: Pre-flight check
+        shell: bash
+        run: |
+          set +e
+          if command -v llama-cli >/dev/null 2>&1; then
+            cli=llama-cli
+          elif command -v llama-cli.exe >/dev/null 2>&1; then
+            cli=llama-cli.exe
+          else
+            echo "::error::llama-cli is not on PATH"
+            exit 1
+          fi
+          echo "Using: $(command -v "$cli")"
+          "$cli" --version 2>&1 | head -10 || true
+
+      # ── Inference ───────────────────────────────────────────────────────
+      - name: Run inference
+        id: infer
+        shell: bash
+        run: |
+          # Don't `set -e` — we want to capture exit status and continue
+          # so the summary step always runs.
+          set +e
+
+          if command -v llama-cli >/dev/null 2>&1; then
+            CLI=llama-cli
+          else
+            CLI=llama-cli.exe
+          fi
+
+          mkdir -p out
+          STDOUT="out/${MODEL_LABEL}.stdout.txt"
+          STDERR="out/${MODEL_LABEL}.stderr.txt"
+
+          # On macOS Apple Silicon, llama.cpp's Metal backend is active by
+          # default. `-ngl 999` asks it to push every transformer block to
+          # the GPU; harmless on CPU-only builds (flag is ignored).
+          NGL_ARG=()
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            NGL_ARG=(-ngl 999)
+          fi
+
+          # Quote the prompt to survive special characters.
+          # -c 2048:           cap context (KV cache scales with ctx, so an
+          #                    unbounded default would blow M1's 7 GB budget
+          #                    on the bigger models).
+          # --single-turn:     applies the model's chat template once and exits.
+          # --no-display-prompt: stdout only contains the model's generation.
+          # --simple-io:       line-buffered, no fancy terminal escapes.
+          # --temp 0 + --seed: as much determinism as llama.cpp gives.
+          start_ts=$(date +%s)
+          "$CLI" \
+            -hf "${MODEL_HF}:${MODEL_QUANT}" \
+            -p "$PROMPT" \
+            -n "$N_PREDICT" \
+            -c 2048 \
+            --temp 0 \
+            --seed "$SEED" \
+            --single-turn \
+            --no-display-prompt \
+            --simple-io \
+            "${NGL_ARG[@]}" \
+            > "$STDOUT" 2> "$STDERR"
+          status=$?
+          end_ts=$(date +%s)
+
+          elapsed=$(( end_ts - start_ts ))
+          echo "status=$status"     >> "$GITHUB_OUTPUT"
+          echo "elapsed=$elapsed"   >> "$GITHUB_OUTPUT"
+
+          # Extract llama.cpp's own timing lines for the summary. They look
+          # like 'llama_perf_*: ... X tokens per second' in recent builds,
+          # or 'llama_print_timings: ...' in older ones. Grab both.
+          grep -E 'llama_(perf|print_timings)' "$STDERR" > out/${MODEL_LABEL}.timings.txt 2>/dev/null || true
+
+          if [ $status -ne 0 ]; then
+            echo "::warning::llama-cli exited $status for ${MODEL_LABEL} on ${{ matrix.runner }}"
+          fi
+
+      # ── Summary ─────────────────────────────────────────────────────────
+      - name: Write step summary
+        if: always()
+        shell: bash
+        env:
+          ELAPSED:  ${{ steps.infer.outputs.elapsed }}
+          STATUS:   ${{ steps.infer.outputs.status }}
+        run: |
+          STDOUT="out/${MODEL_LABEL}.stdout.txt"
+          STDERR="out/${MODEL_LABEL}.stderr.txt"
+          TIMINGS="out/${MODEL_LABEL}.timings.txt"
+
+          {
+            printf '## 🤖 `%s` on `%s`\n\n' "$MODEL_LABEL" "${{ matrix.runner }}"
+            printf '| Field | Value |\n|---|---|\n'
+            printf '| Model | `%s` |\n'   "$MODEL_HF"
+            printf '| Quant | `%s` |\n'   "$MODEL_QUANT"
+            printf '| Runner | `%s` (%s %s) |\n' "${{ matrix.runner }}" "$RUNNER_OS" "$RUNNER_ARCH"
+            printf '| Wall-clock incl. download & load | %ss |\n' "${ELAPSED:-?}"
+            printf '| llama-cli exit | %s |\n' "${STATUS:-?}"
+            printf '| Prompt tokens cap | %s |\n' "$N_PREDICT"
+
+            printf '\n**Prompt**\n\n```text\n%s\n```\n\n' "$PROMPT"
+
+            printf '**Generated output**\n\n```text\n'
+            if [ -s "$STDOUT" ]; then
+              # Cap to keep summaries from blowing up if the model rambles.
+              head -c 8000 "$STDOUT"
+              sz=$(wc -c < "$STDOUT")
+              if [ "$sz" -gt 8000 ]; then printf '\n…(truncated, %s bytes total)' "$sz"; fi
+            else
+              printf '(empty — check stderr)'
+            fi
+            printf '\n```\n\n'
+
+            if [ -s "$TIMINGS" ]; then
+              printf '**llama.cpp timings**\n\n```text\n'
+              cat "$TIMINGS"
+              printf '```\n\n'
+            fi
+
+            printf '<details><summary>llama-cli stderr (last 80 lines)</summary>\n\n```text\n'
+            if [ -s "$STDERR" ]; then
+              tail -n 80 "$STDERR"
+            else
+              printf '(empty)'
+            fi
+            printf '\n```\n\n</details>\n\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload inference artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: inference-${{ matrix.runner }}-${{ matrix.model.label }}
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 14
